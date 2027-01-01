@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.4 - 2027-01-01 Faster Claude notification hooks
+
+Claude can run the startup and first prompt hooks before it creates the transcript. Agent Link now uses the matching session ID and transcript filename immediately. It checks Desktop aliases by recipient, reuses directory listings within each hook run, and skips mail that cannot trigger a notice or reminder. The five-second timeout is unchanged.
+
 ## 0.6.3 - 2026-10-14 Archive fails closed, and a killed server no longer leaves its app-server running
 
 **Upgrade:** update the plugin on each host, then restart every Claude and Codex session. Claude Code's plugin update skips a change that keeps the same version number, so 0.6.2 installs did not pick up the fixes in this release until this version bump. A directory-marketplace install of Claude Code runs the plugin from its folder, so fast-forward that folder to the released `main` on a clean tree (see the README). Codex reinstalls the plugin from its local marketplace.

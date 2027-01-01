@@ -38,11 +38,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { openMailbox } from "./mailbox.js";
 import {
-  findClaudeSessionById,
   findSidecarSessionById,
   findTranscriptSessionByCliId
 } from "./session-index.js";
-import { claudeSessionAliases } from "./identity.js";
+import { canonicalClaudeSessionId, claudeSessionAliases } from "./identity.js";
 import { renderHookNotice } from "../shared/envelope.js";
 import { isAnticipating, reminderSettings } from "../delivery/message-status.js";
 import { REMINDER_VIA, claimReminders, dueUnanswered, reminderNoticeFor, takeStopSlot } from "../delivery/reminders.js";
@@ -86,7 +85,7 @@ function logHookFailure(line) {
  */
 export function runNotifyHook(payload, {
   resolveSession = resolveHookSession,
-  findSidecarById = (id) => findSidecarSessionById(id),
+  findSidecarById,
   mailboxOpener = () => openMailbox(),
   log = logHookFailure,
   now = () => Date.now(),
@@ -125,7 +124,16 @@ export function runNotifyHook(payload, {
       // A role-addressed message handed over to the role's new holder
       // (R7.20) is the new holder's, read from the current role table.
       const table = roleTable();
-      const mine = mailForSession(all, session, { cliSessionId, findSidecarById, table });
+      const directoryCache = new Map();
+      const lookup = findSidecarById ?? ((id) => findSidecarSessionById(id, { directoryCache }));
+      if (session.needsSidecar) {
+        session = findRecipientSidecar(all, cliSessionId, lookup);
+        if (!session) return {};
+      }
+      const mine = mailForSession(all, session, {
+        cliSessionId, table, isStop, remind,
+        findSidecarById: lookup
+      });
       // A message handed over to this session is new to it (R7.20) until it
       // is delivered here, whatever the previous holder saw.
       const ids = new Set([...claudeSessionAliases(session), cliSessionId, `claude:${cliSessionId}`]);
@@ -189,19 +197,42 @@ export function renderNotice(pending) {
   return renderHookNotice(pending);
 }
 
-// Resolve the receiving session as cheaply as possible:
-//   1. the payload's transcript_path, when it names this session (O(1));
-//   2. a sidecar whose cliSessionId matches, then a transcript scan.
+// Claude supplies the session id and transcript path before it creates the
+// file. A matching filename identifies the same CLI session as the eventual
+// transcript. Never invoke the general registry search from a timed hook.
 /**
  * @param {string} cliSessionId
- * @param {{transcriptPath?: string, desktopRoot?: string, codeRoot?: string, projectsRoot?: string}} [options]
+ * @param {{transcriptPath?: string | null, projectsRoot?: string}} [options]
  */
-export function resolveHookSession(cliSessionId, { transcriptPath, ...roots } = {}) {
-  if (transcriptPath && path.basename(transcriptPath, ".jsonl") === cliSessionId) {
-    const session = findTranscriptSessionByCliId(cliSessionId, { transcriptPath, projectsRoot: roots.projectsRoot });
-    if (session) return session;
+export function resolveHookSession(cliSessionId, { transcriptPath, projectsRoot } = {}) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(cliSessionId)) return null;
+  if (transcriptPath && path.basename(transcriptPath) === cliSessionId + ".jsonl") {
+    return { cliSessionId, sessionId: canonicalClaudeSessionId(cliSessionId) };
   }
-  return findClaudeSessionById(cliSessionId, roots);
+  // Older hosts can omit the path. Probe transcript filenames only, without
+  // opening unrelated Desktop records.
+  return findTranscriptSessionByCliId(cliSessionId, { projectsRoot })
+    ?? { cliSessionId, needsSidecar: true };
+}
+
+// A legacy payload without a usable transcript needs independent evidence.
+// Only a Desktop recipient in the mailbox can supply a useful alias. Prefer
+// the current CLI id, and never guess between conflicting prior ids.
+function findRecipientSidecar(all, cliSessionId, lookup) {
+  const recipients = new Set(all.map((row) => row.to_session_id));
+  let prior = null;
+  let ambiguous = false;
+  for (const id of recipients) {
+    if (typeof id !== "string" || !id.startsWith("local_")) continue;
+    const sidecar = lookup(id);
+    if (!sidecar || sidecar.sessionId !== id) continue;
+    if (sidecar.cliSessionId === cliSessionId) return sidecar;
+    if (Array.isArray(sidecar.priorCliSessionIds) && sidecar.priorCliSessionIds.includes(cliSessionId)) {
+      if (prior) ambiguous = true;
+      prior = sidecar;
+    }
+  }
+  return ambiguous ? null : prior;
 }
 
 // Mail for every id form of this session, oldest first. A session resolved
@@ -209,7 +240,7 @@ export function resolveHookSession(cliSessionId, { transcriptPath, ...roots } = 
 // addressed to some other `local_` id is checked against that one sidecar
 // file directly (no walk over every sidecar). A message handed over through a
 // role (R7.20) belongs to the role's current holder instead.
-function mailForSession(all, session, { cliSessionId, findSidecarById, table = null }) {
+function mailForSession(all, session, { cliSessionId, findSidecarById, table, isStop, remind }) {
   const aliases = new Set(claudeSessionAliases(session));
   const holderIds = new Set([...aliases, cliSessionId, `claude:${cliSessionId}`]);
   const checked = new Map();
@@ -229,6 +260,9 @@ function mailForSession(all, session, { cliSessionId, findSidecarById, table = n
     return checked.get(toId);
   };
   return all.filter((m) => {
+    // Retain all anticipating rows for reminder suppression and the Stop
+    // guard. A delivered FYI cannot produce a notice or a reminder.
+    if (!(remind && isAnticipating(m)) && (isStop || !isPendingFor(m, table, holderIds))) return false;
     const holder = handedOverTo(m, table);
     return holder ? addressNames(holder, holderIds) : isOurs(m.to_session_id);
   }).sort((a, b) => a.sent_at - b.sent_at);

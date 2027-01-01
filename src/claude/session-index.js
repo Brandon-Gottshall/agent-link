@@ -227,10 +227,11 @@ function withTranscript(session, projectsRoot) {
 // transcript scan). Returns null for ids that are not `local_<uuid>` files.
 export function findSidecarSessionById(sessionId, {
   desktopRoot = DEFAULT_DESKTOP_ROOT,
-  codeRoot = DEFAULT_CODE_ROOT
+  codeRoot = DEFAULT_CODE_ROOT,
+  directoryCache = undefined
 } = {}) {
   for (const [root, surface] of [[desktopRoot, "desktop"], [codeRoot, "code"]]) {
-    const file = findSidecarFileById(root, sessionId);
+    const file = findSidecarFileById(root, sessionId, { directoryCache });
     const parsed = file ? parseSidecarCached(file) : null;
     if (parsed) return normalizeSidecar(parsed, surface);
   }
@@ -239,7 +240,7 @@ export function findSidecarSessionById(sessionId, {
 
 // Sidecars live at <root>/<account>/<org>/<sessionId>.json. Look the file up
 // by name instead of parsing every sidecar.
-export function findSidecarFileById(root, sessionId, { maxDepth = 3 } = {}) {
+export function findSidecarFileById(root, sessionId, { maxDepth = 3, directoryCache = undefined } = {}) {
   if (!root || !sessionId || !/^local_[0-9A-Za-z-]+$/.test(sessionId)) return null;
   const name = `${sessionId}.json`;
   const visit = (dir, depth) => {
@@ -250,15 +251,20 @@ export function findSidecarFileById(root, sessionId, { maxDepth = 3 } = {}) {
       // not here
     }
     if (depth >= maxDepth) return null;
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return null;
+    // One hook can check many addresses. Cache only subdirectory names for
+    // this invocation, never the presence or contents of a session file.
+    let children = directoryCache?.get(dir);
+    if (!children) {
+      try {
+        children = fs.readdirSync(dir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      } catch {
+        children = [];
+      }
+      directoryCache?.set(dir, children);
     }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const found = visit(path.join(dir, entry.name), depth + 1);
+    for (const child of children) {
+      const found = visit(path.join(dir, child), depth + 1);
       if (found) return found;
     }
     return null;
