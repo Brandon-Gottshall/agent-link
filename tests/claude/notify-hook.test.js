@@ -189,6 +189,84 @@ function insert(mailboxPath, fields) {
   cleanup(sb);
 }
 
+// Claude can run both hooks before writing the transcript. Verify the I/O
+// bound directly so the regression does not depend on machine speed.
+{
+  const sb = makeSandbox();
+  const cli = loadFixture(SESSION_START_FIXTURE).session_id;
+  const transcriptPath = path.join(sb.tmp, cli + ".jsonl");
+  const root = path.join(os.homedir(), "Library/Application Support/Claude/claude-code-sessions");
+  const folder = path.join(root, path.basename(sb.tmp), "org");
+  fs.mkdirSync(folder, { recursive: true });
+  const sidecar = (id, fields) => fs.writeFileSync(path.join(folder, id + ".json"),
+    JSON.stringify({ sessionId: id, ...fields }));
+  sidecar("local_receiver", { cliSessionId: cli });
+  sidecar("local_unrelated", { cliSessionId: "somebody-else" });
+  for (let n = 0; n < 8; n++) {
+    sidecar("local_history-" + n, { cliSessionId: "old-" + n });
+    insert(sb.mailboxPath, { fromSessionId: OTHER, toSessionId: "local_missing-" + n, body: "foreign" });
+  }
+  insert(sb.mailboxPath, { fromSessionId: SENDER_A, toSessionId: cli, body: "private direct" });
+  insert(sb.mailboxPath, { fromSessionId: SENDER_B, toSessionId: "local_receiver", body: "private alias" });
+  insert(sb.mailboxPath, { fromSessionId: SENDER_C, toSessionId: "local_unrelated", body: "foreign" });
+  const delivered = insert(sb.mailboxPath, { fromSessionId: OTHER, toSessionId: "local_history-0", body: "seen" });
+  const mailbox = openMailbox({ mailboxPath: sb.mailboxPath });
+  mailbox.markDelivered({ messageId: delivered });
+  mailbox.close();
+  const read = fs.readFileSync;
+  const list = fs.readdirSync;
+  const check = (event, expected) => {
+    const reads = [];
+    const listings = [];
+    let result;
+    try {
+      fs.readFileSync = (file, ...args) => {
+        if (String(file).startsWith(folder + path.sep)) reads.push(path.basename(file));
+        return read(file, ...args);
+      };
+      fs.readdirSync = (dir, ...args) => {
+        listings.push(dir);
+        return list(dir, ...args);
+      };
+      result = notifyHook.runNotifyHook(
+        { session_id: cli, transcript_path: transcriptPath, hook_event_name: event },
+        { mailboxOpener: () => openMailbox({ mailboxPath: sb.mailboxPath }) }
+      );
+    } finally {
+      fs.readFileSync = read;
+      fs.readdirSync = list;
+    }
+    assert.ok(!listings.includes(path.join(os.homedir(), ".claude", "projects")), "no project scan");
+    assert.ok(listings.filter((d) => d === folder).length <= 1, "list a directory at most once per hook");
+    // Unchanged sidecars may already be cached by this test process.
+    assert.ok(reads.every((name) => ["local_receiver.json", "local_unrelated.json"].includes(name)));
+    if (event === "SessionStart") assert.equal(reads.length, 2);
+    const notice = result.hookSpecificOutput.additionalContext;
+    assert.match(notice, expected);
+    assert.doesNotMatch(notice, /private|foreign/);
+    assert.ok(!notice.includes(addr(SENDER_C)));
+  };
+  try {
+    check("SessionStart", /2 pending/);
+    check("UserPromptSubmit", /2 pending/);
+    assert.equal(fs.existsSync(transcriptPath), false);
+    const withoutPath = notifyHook.runNotifyHook(
+      { session_id: cli, hook_event_name: "UserPromptSubmit" },
+      { mailboxOpener: () => openMailbox({ mailboxPath: sb.mailboxPath }) }
+    );
+    assert.match(withoutPath.hookSpecificOutput.additionalContext, /2 pending/);
+    sidecar("local_receiver", { cliSessionId: "changed-recipient" });
+    check("UserPromptSubmit", /1 pending/);
+    assert.deepEqual(notifyHook.runNotifyHook(
+      { session_id: cli, transcript_path: path.join(sb.tmp, "other.jsonl"), hook_event_name: "SessionStart" },
+      { mailboxOpener: () => openMailbox({ mailboxPath: sb.mailboxPath }) }
+    ), {});
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+    cleanup(sb);
+  }
+}
+
 // P4-12: the production hook ignores AGENT_LINK_TEST_REGISTRY. A registry
 // naming the session no longer makes an unknown session receive the nudge.
 {

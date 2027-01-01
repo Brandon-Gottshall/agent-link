@@ -10910,7 +10910,7 @@ function appendJsonlSync(filePath, records) {
 // src/shared/state.js
 import fs3 from "node:fs";
 function pluginVersion() {
-  if (true) return "0.6.3";
+  if (true) return "0.6.4";
   try {
     const pkg = JSON.parse(fs3.readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     return typeof pkg.version === "string" ? pkg.version : null;
@@ -20276,7 +20276,7 @@ function normalizeThreadIdArguments(definition, args) {
 // src/server/config.js
 import { readFileSync } from "node:fs";
 function serverVersion() {
-  if (true) return "0.6.3";
+  if (true) return "0.6.4";
   try {
     const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     return typeof pkg.version === "string" ? pkg.version : "0.0.0-dev";
@@ -20481,7 +20481,7 @@ function withTranscript(session, projectsRoot) {
   const file = findTranscriptFileByCliId(session.cliSessionId, projectsRoot);
   return file ? { ...session, transcriptPath: file } : session;
 }
-function findSidecarFileById(root, sessionId, { maxDepth = 3 } = {}) {
+function findSidecarFileById(root, sessionId, { maxDepth = 3, directoryCache = void 0 } = {}) {
   if (!root || !sessionId || !/^local_[0-9A-Za-z-]+$/.test(sessionId)) return null;
   const name = `${sessionId}.json`;
   const visit = (dir, depth) => {
@@ -20491,15 +20491,17 @@ function findSidecarFileById(root, sessionId, { maxDepth = 3 } = {}) {
     } catch {
     }
     if (depth >= maxDepth) return null;
-    let entries;
-    try {
-      entries = fs6.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return null;
+    let children = directoryCache?.get(dir);
+    if (!children) {
+      try {
+        children = fs6.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      } catch {
+        children = [];
+      }
+      directoryCache?.set(dir, children);
     }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const found = visit(path6.join(dir, entry.name), depth + 1);
+    for (const child of children) {
+      const found = visit(path6.join(dir, child), depth + 1);
       if (found) return found;
     }
     return null;
@@ -21435,7 +21437,7 @@ var DEFAULT_STARTUP_FAILURE_CACHE_MS = 60 * 1e3;
 var MAX_UNIX_SOCKET_PATH_BYTES = 100;
 var RECENT_NOTIFICATIONS = 20;
 var MAX_TRACKED_METHODS = 64;
-var AGENT_LINK_VERSION = true ? "0.6.3" : readPackageVersion();
+var AGENT_LINK_VERSION = true ? "0.6.4" : readPackageVersion();
 var SERVER_REQUEST_DECLINES = Object.freeze({
   "item/commandExecution/requestApproval": { decision: "decline" },
   "item/fileChange/requestApproval": { decision: "decline" },
